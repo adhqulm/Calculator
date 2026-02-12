@@ -1,6 +1,7 @@
-# flake8: noqa
-
-"""Graphing Calculator (Tkinter + Matplotlib)"""
+"""Graphing Calculator (Tkinter + Matplotlib) + Basic Calculator
+with Explicit (y=f(x), x=g(y), lines) & Implicit F(x,y)=0 plotting,
+plus robust zero-contour fallback tolerance.
+"""
 
 import re
 import tkinter as tk
@@ -17,9 +18,11 @@ ALLOWED = {
     'cos': np.cos,
     'tan': np.tan,
 }
-_VALID_CHARS = re.compile(r"^[0-9a-zA-Z_.,()+\-*/^ \t]*$")
-_ALLOWED_NAMES = set(ALLOWED.keys()) | {'x'}
+_VALID_CHARS = re.compile(r"^[0-9a-zA-Z_.,()+\-*/^=\t ]*$")  # allow '='
+_ALLOWED_NAMES = set(ALLOWED.keys()) | {'x', 'y'}
 _NAME_TOKEN_RE = re.compile(r"\b[a-zA-Z_]\w*\b")
+
+# -------- Normalization & evaluation helpers --------
 
 
 def _normalize_expr(expr: str) -> str:
@@ -28,10 +31,10 @@ def _normalize_expr(expr: str) -> str:
     s = expr.strip()
     # unicode operators
     s = (s.replace('\u2212', '-')
-           .replace('\u2013', '-')
-           .replace('\u2014', '-')
-           .replace('\u00D7', '*')
-           .replace('\u00F7', '/'))
+         .replace('\u2013', '-')
+         .replace('\u2014', '-')
+         .replace('\u00D7', '*')
+         .replace('\u00F7', '/'))
     # caret to power
     s = s.replace('^', '**')
     # decimal comma to dot
@@ -44,17 +47,17 @@ def _normalize_expr(expr: str) -> str:
         raise ValueError("Unsupported character in expression")
 
     # implicit multiplication:
-    # number|x|) followed by (|x|function|pi
-    funcs = r'(?:sqrt|sin|cos|tan|pi|x|\()'
-    s = re.sub(r'(?:(?<=\d)|(?<=x)|(?<=\)))\s*(?=(' + funcs + r'))', '*', s)
+    funcs = r'(?:sqrt|sin|cos|tan|pi|x|y|\()'
+    # number|x|y|) followed by (|x|y|function|pi
+    s = re.sub(r'(?:(?<=\d)|(?<=x)|(?<=y)|(?<=\)))\s*(?=(' + funcs + r'))', '*', s)
     # ) followed by number
     s = re.sub(r'(?<=\))\s*(?=\d)', '*', s)
-    # number followed by x
-    s = re.sub(r'(?<=\d)\s*(?=x)', '*', s)
-    # x followed by number
-    s = re.sub(r'(?<=x)\s*(?=\d)', '*', s)
-    # pi followed by x/number/(
-    s = re.sub(r'(?<=pi)\s*(?=(x|\(|\d))', '*', s)
+    # number followed by x|y
+    s = re.sub(r'(?<=\d)\s*(?=[xy])', '*', s)
+    # x|y followed by number
+    s = re.sub(r'(?<=[xy])\s*(?=\d)', '*', s)
+    # pi followed by x|y|number|(
+    s = re.sub(r'(?<=pi)\s*(?=(x|y|\(|\d))', '*', s)
     # NOTE: removed buggy rule that turned sin(x) into sin*(x)
 
     names = set(_NAME_TOKEN_RE.findall(s))
@@ -63,6 +66,10 @@ def _normalize_expr(expr: str) -> str:
         raise ValueError(f"Unknown name(s): {', '.join(sorted(unknown))}")
 
     return s
+
+
+def _contains_var(expr: str) -> bool:
+    return bool(re.search(r'\b[xy]\b', expr))
 
 
 def eval_expr(expr: str, x):
@@ -74,18 +81,98 @@ def eval_expr(expr: str, x):
     return out
 
 
+def _is_implicit(expr_text: str) -> bool:
+    # Implicit if it contains '=' OR references y, unless it's clearly y=... explicit
+    if '=' in expr_text:
+        return True
+    if re.search(r'\by\b', expr_text) and not re.match(r'^\s*y\s*=', expr_text):
+        return True
+    return False
+
+
+def _split_equation(expr_text: str):
+    # returns (lhs, rhs); if no '=', interpret as "expr = 0"
+    if '=' in expr_text:
+        parts = expr_text.split('=')
+        if len(parts) != 2:
+            raise ValueError("Only a single '=' is supported.")
+        return parts[0].strip(), parts[1].strip()
+    return expr_text.strip(), "0"
+
+
+def eval_expr2D(expr_text: str, X, Y):
+    # Build F(X,Y) = LHS - RHS
+    lhs, rhs = _split_equation(expr_text)
+    lhs_n = _normalize_expr(lhs)
+    rhs_n = _normalize_expr(rhs)
+    try:
+        L = eval(lhs_n, {"__builtins__": {}}, {**ALLOWED, "x": X, "y": Y})
+        R = eval(rhs_n, {"__builtins__": {}}, {**ALLOWED, "x": X, "y": Y})
+    except Exception as err:
+        raise ValueError(f"Error in implicit expression: {err}")
+    return np.asarray(L, dtype=float) - np.asarray(R, dtype=float)
+
+
+# -------- Parsing of special explicit forms --------
+
+_y_eq_re = re.compile(r'^\s*y\s*=\s*(.+)$', re.IGNORECASE)
+_x_eq_re = re.compile(r'^\s*x\s*=\s*(.+)$', re.IGNORECASE)
+
+
+def _classify_equation(expr_text: str):
+    """
+    Returns a dict describing how to plot:
+    - {'kind':'y_of_x', 'rhs': <expr in x>}
+    - {'kind':'x_of_y', 'rhs': <expr in y>}
+    - {'kind':'vline', 'x0': float}
+    - {'kind':'hline', 'y0': float}
+    - {'kind':'implicit'}
+    """
+    s = expr_text.strip()
+    # y = ...
+    m = _y_eq_re.match(s)
+    if m:
+        rhs = m.group(1).strip()
+        try:
+            val = float(_normalize_expr(rhs))
+            return {'kind': 'hline', 'y0': val}
+        except Exception:
+            if re.search(r'\by\b', rhs):
+                return {'kind': 'implicit'}
+            return {'kind': 'y_of_x', 'rhs': rhs}
+
+    # x = ...
+    m = _x_eq_re.match(s)
+    if m:
+        rhs = m.group(1).strip()
+        try:
+            val = float(_normalize_expr(rhs))
+            return {'kind': 'vline', 'x0': val}
+        except Exception:
+            if re.search(r'\bx\b', rhs):
+                return {'kind': 'implicit'}
+            return {'kind': 'x_of_y', 'rhs': rhs}
+
+    if _is_implicit(s):
+        return {'kind': 'implicit'}
+
+    return {'kind': 'y_of_x', 'rhs': s}
+
+
+# ====================== UI APP ======================
+
 class GraphingCalculator(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Graphing Calculator")
-        self.geometry("1120x720")
-        self.minsize(1024, 640)
+        self.geometry("1120x780")
+        self.minsize(1024, 680)
         self._replot_after = None
         self._init_style()
         self._build_ui()
         self.plot()
 
-    # --- TI styling ---
+    # --- Styling ---
     def _init_style(self):
         try:
             style = ttk.Style(self)
@@ -110,59 +197,45 @@ class GraphingCalculator(tk.Tk):
 
         self.configure(bg=self.colors["bg"])
 
-        # Frames
         style.configure("TI.TFrame", background=self.colors["bg"])
         style.configure("TI.Panel.TLabelframe", background=self.colors["panel"], foreground="#e6edf3")
         style.configure("TI.Panel.TLabelframe.Label", background=self.colors["panel"], foreground="#e6edf3")
         style.configure("TI.Panel.TFrame", background=self.colors["panel"])
         style.configure("TI.Status.TLabel", background="#111315", foreground="#9aa0a6", padding=(8, 4))
 
-        # Labels
         style.configure("TI.TLabel", background=self.colors["panel"], foreground="#e6edf3")
-        style.configure("TI.Small.TLabel", background=self.colors["panel"], foreground="#c9d1d9", font=("Roboto Mono", 9))
+        style.configure("TI.Small.TLabel", background=self.colors["panel"],
+                        foreground="#c9d1d9", font=("Roboto Mono", 9))
 
-        # Entries
         style.configure("TI.TEntry", fieldbackground="#0f1419", foreground="#e6edf3", bordercolor="#3a424b")
-        style.map("TI.TEntry", fieldbackground=[("focus", "#0d1117")], bordercolor=[("focus", self.colors["accent"])])
+        style.map("TI.TEntry", fieldbackground=[("focus", "#0d1117")],
+                  bordercolor=[("focus", self.colors["accent"])])
 
-        # Buttons
-        style.configure("TI.TButton",
-                        background=self.colors["button_bg"], foreground=self.colors["button_fg"],
-                        padding=6)
-        style.map("TI.TButton",
-                  background=[("active", self.colors["button_active"])],
+        style.configure("TI.TButton", background=self.colors["button_bg"],
+                        foreground=self.colors["button_fg"], padding=6)
+        style.map("TI.TButton", background=[("active", self.colors["button_active"])],
                   foreground=[("disabled", "#6b7280")])
 
-        style.configure("TI.Primary.TButton",
-                        background=self.colors["accent"], foreground="#0b0f10", padding=6)
+        style.configure("TI.Primary.TButton", background=self.colors["accent"], foreground="#0b0f10", padding=6)
         style.map("TI.Primary.TButton", background=[("active", "#2ec88a")])
 
-        style.configure("TI.Danger.TButton",
-                        background=self.colors["danger"], foreground="#ffffff", padding=6)
+        style.configure("TI.Danger.TButton", background=self.colors["danger"], foreground="#ffffff", padding=6)
         style.map("TI.Danger.TButton", background=[("active", "#b3363f")])
 
-        # LCD display
-        style.configure("TI.LCD.TLabel",
-                        background=self.colors["lcd_bg"],
-                        foreground=self.colors["lcd_fg"],
-                        font=("JetBrains Mono", 14),
-                        padding=(10, 8))
-        style.configure("TI.LCD.Small.TLabel",
-                        background=self.colors["lcd_bg"],
-                        foreground=self.colors["lcd_fg"],
-                        font=("JetBrains Mono", 11),
-                        padding=(10, 6))
+        style.configure("TI.LCD.TLabel", background=self.colors["lcd_bg"], foreground=self.colors["lcd_fg"],
+                        font=("JetBrains Mono", 14), padding=(10, 8))
+        style.configure("TI.LCD.Small.TLabel", background=self.colors["lcd_bg"], foreground=self.colors["lcd_fg"],
+                        font=("JetBrains Mono", 11), padding=(10, 6))
 
     # --- UI ---
     def _build_ui(self):
         root = ttk.Frame(self, style="TI.TFrame", padding=10)
         root.pack(fill=tk.BOTH, expand=True)
 
-        # Left: Calculator body
+        # Left: Calculator
         left = ttk.Labelframe(root, text="Calculator", style="TI.Panel.TLabelframe", padding=10)
         left.pack(side=tk.LEFT, fill=tk.Y)
 
-        # LCD-like display
         lcd = ttk.Frame(left, style="TI.Panel.TFrame", padding=6)
         lcd.pack(fill=tk.X, pady=(0, 10))
 
@@ -172,52 +245,78 @@ class GraphingCalculator(tk.Tk):
         self.expr_entry.grid(row=0, column=0, columnspan=7, sticky="we", padx=(0, 8))
         lcd.columnconfigure(6, weight=1)
 
-        # Big LCD label for equation preview
-        self.lcd_expr = ttk.Label(lcd, text="f(x) = x^2", style="TI.LCD.TLabel", anchor="w")
+        self.lcd_expr = ttk.Label(lcd, text="Equation: y = x^2", style="TI.LCD.TLabel", anchor="w")
         self.lcd_expr.grid(row=1, column=0, columnspan=7, sticky="we", pady=(8, 0))
 
-        # Quick evaluate area
         quick = ttk.Frame(left, style="TI.Panel.TFrame")
         quick.pack(fill=tk.X, pady=(0, 10))
 
         ttk.Label(quick, text="x =", style="TI.TLabel").grid(row=0, column=0, sticky="w")
         self.x0_var = tk.StringVar(value="0")
-        ttk.Entry(quick, textvariable=self.x0_var, width=10, style="TI.TEntry").grid(row=0, column=1, sticky="w", padx=(6, 10))
+        ttk.Entry(quick, textvariable=self.x0_var, width=10,
+                 style="TI.TEntry").grid(row=0, column=1, sticky="w", padx=(6, 10))
         ttk.Button(quick, text="Evaluate f(x)", style="TI.Primary.TButton", command=self.eval_at_point)\
             .grid(row=0, column=2, sticky="w")
         self.fx_label = ttk.Label(quick, text="f(x) = –", style="TI.LCD.Small.TLabel", anchor="w")
         self.fx_label.grid(row=1, column=0, columnspan=3, sticky="we", pady=(8, 0))
 
-        # Domain controls
+        # track last focused entry for keypad typing
+        self._last_entry = self.expr_entry
+        self.expr_entry.bind("<FocusIn>", lambda e: setattr(self, "_last_entry", self.expr_entry))
+        self.basic_entry = None
+
+        # Window controls
         dom = ttk.Labelframe(left, text="Window", style="TI.Panel.TLabelframe", padding=8)
         dom.pack(fill=tk.X, pady=(0, 10))
 
         ttk.Label(dom, text="Xmin", style="TI.TLabel").grid(row=0, column=0, sticky="w")
         self.xmin_var = tk.StringVar(value="-10")
-        ttk.Entry(dom, textvariable=self.xmin_var, width=8, style="TI.TEntry").grid(row=0, column=1, sticky="w", padx=(6, 12))
+        ttk.Entry(dom, textvariable=self.xmin_var, width=8,
+                 style="TI.TEntry").grid(row=0, column=1, sticky="w", padx=(6, 12))
 
         ttk.Label(dom, text="Xmax", style="TI.TLabel").grid(row=0, column=2, sticky="w")
         self.xmax_var = tk.StringVar(value="10")
-        ttk.Entry(dom, textvariable=self.xmax_var, width=8, style="TI.TEntry").grid(row=0, column=3, sticky="w", padx=(6, 12))
+        ttk.Entry(dom, textvariable=self.xmax_var, width=8,
+                 style="TI.TEntry").grid(row=0, column=3, sticky="w", padx=(6, 12))
 
         ttk.Label(dom, text="Ymin", style="TI.TLabel").grid(row=1, column=0, sticky="w")
         self.ymin_var = tk.StringVar(value="-10")
-        ttk.Entry(dom, textvariable=self.ymin_var, width=8, style="TI.TEntry").grid(row=1, column=1, sticky="w", padx=(6, 12))
+        ttk.Entry(dom, textvariable=self.ymin_var, width=8,
+                 style="TI.TEntry").grid(row=1, column=1, sticky="w", padx=(6, 12))
 
         ttk.Label(dom, text="Ymax", style="TI.TLabel").grid(row=1, column=2, sticky="w")
         self.ymax_var = tk.StringVar(value="10")
-        ttk.Entry(dom, textvariable=self.ymax_var, width=8, style="TI.TEntry").grid(row=1, column=3, sticky="w", padx=(6, 12))
+        ttk.Entry(dom, textvariable=self.ymax_var, width=8,
+                 style="TI.TEntry").grid(row=1, column=3, sticky="w", padx=(6, 12))
 
         ttk.Label(dom, text="Samples", style="TI.TLabel").grid(row=0, column=4, sticky="e")
         self.samples_var = tk.StringVar(value="1000")
-        ttk.Entry(dom, textvariable=self.samples_var, width=8, style="TI.TEntry").grid(row=0, column=5, sticky="w", padx=(6, 12))
+        ttk.Entry(dom, textvariable=self.samples_var, width=8,
+                 style="TI.TEntry").grid(row=0, column=5, sticky="w", padx=(6, 12))
 
         ttk.Label(dom, text="Type", style="TI.TLabel").grid(row=1, column=4, sticky="e")
         self.plot_type = tk.StringVar(value="line")
         ttk.Combobox(dom, textvariable=self.plot_type, values=["line", "bar"], width=8, state="readonly")\
             .grid(row=1, column=5, sticky="w", padx=(6, 0))
 
-        # Action buttons
+        # Basic calculator
+        basic = ttk.Labelframe(left, text="Basic Calculator", style="TI.Panel.TLabelframe", padding=8)
+        basic.pack(fill=tk.X, pady=(0, 10))
+
+        ttk.Label(basic, text="Expr", style="TI.TLabel").grid(row=0, column=0, sticky="w")
+        self.basic_expr_var = tk.StringVar(value="2+2")
+        self.basic_entry = ttk.Entry(basic, textvariable=self.basic_expr_var, width=18, style="TI.TEntry",
+                                     font=("JetBrains Mono", 12))
+        self.basic_entry.grid(row=0, column=1, sticky="we", padx=(6, 10))
+        ttk.Button(basic, text="Enter", style="TI.Primary.TButton", command=self.eval_basic)\
+            .grid(row=0, column=2, sticky="w")
+        self.basic_out = ttk.Label(basic, text="Result = ", style="TI.LCD.Small.TLabel", anchor="w")
+        self.basic_out.grid(row=1, column=0, columnspan=3, sticky="we", pady=(8, 0))
+        basic.columnconfigure(1, weight=1)
+
+        self.basic_entry.bind("<FocusIn>", lambda e: setattr(self, "_last_entry", self.basic_entry))
+
+        # Actions
         actions = ttk.Frame(left, style="TI.Panel.TFrame")
         actions.pack(fill=tk.X, pady=(0, 8))
         ttk.Button(actions, text="PLOT", style="TI.Primary.TButton", command=self.plot)\
@@ -239,7 +338,6 @@ class GraphingCalculator(tk.Tk):
             ["0", ".", "^", "=", "x^2"],
             ["sin(", "cos(", "tan(", "CLR"]
         ]
-
         for r, row in enumerate(buttons):
             for c, label in enumerate(row):
                 style = "TI.TButton"
@@ -247,12 +345,10 @@ class GraphingCalculator(tk.Tk):
                     style = "TI.Primary.TButton"
                 if label in ("DEL", "CLR"):
                     style = "TI.Danger.TButton"
-
                 ttk.Button(
-                    keypad, text=label, style=style,
+                    keypad, text=label, style=style, takefocus=False,
                     command=lambda t=label: self.on_keypad(t)
                 ).grid(row=r, column=c, padx=3, pady=3, sticky="nsew")
-
         for i in range(5):
             keypad.columnconfigure(i, weight=1)
         for i in range(len(buttons)):
@@ -272,12 +368,14 @@ class GraphingCalculator(tk.Tk):
 
         # Status bar
         self.status = tk.StringVar(value="Ready")
-        status_bar = ttk.Label(self, textvariable=self.status, style="TI.Status.TLabel", anchor="w", relief=tk.SUNKEN)
+        status_bar = ttk.Label(self, textvariable=self.status, style="TI.Status.TLabel",
+                               anchor="w", relief=tk.SUNKEN)
         status_bar.pack(side=tk.BOTTOM, fill=tk.X)
 
         # Events
         self.expr_entry.bind("<Return>", lambda _e: self.plot())
         self.expr_entry.bind("<KeyRelease>", self._on_expr_change)
+        self.basic_entry.bind("<Return>", lambda _e: self.eval_basic())
         self.bind("<Control-Return>", lambda _e: self.plot())
         self.bind("<F5>", lambda _e: self.plot())
         self.bind("<Escape>", lambda _e: self.clear_plot())
@@ -291,16 +389,15 @@ class GraphingCalculator(tk.Tk):
         self.ax.spines['left'].set_color("#c9d1d9")
         self.ax.tick_params(colors="#c9d1d9")
         self.ax.set_xlabel("x", color="#e6edf3")
-        self.ax.set_ylabel("f(x)", color="#e6edf3")
-        self.ax.set_title("f(x)", color="#e6edf3")
-        # center axes at x=0 and y=0 (plus shape)
+        self.ax.set_ylabel("y", color="#e6edf3")
+        self.ax.set_title("Equation", color="#e6edf3")
+        # center axes
         self.ax.axhline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
         self.ax.axvline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
 
     def _on_expr_change(self, _e=None):
         expr_text = (self.expr_entry.get() or "").strip()
-        self.lcd_expr.config(text=f"f(x) = {expr_text if expr_text else '–'}")
-
+        self.lcd_expr.config(text=f"Equation: {expr_text if expr_text else '–'}")
         if self._replot_after is not None:
             try:
                 self.after_cancel(self._replot_after)
@@ -309,34 +406,73 @@ class GraphingCalculator(tk.Tk):
         self._replot_after = self.after(500, self.plot)
 
     def _set_status_title(self, expr_text: str):
-        self.ax.set_title(f"f(x) = {expr_text if expr_text.strip() else '–'}", color="#e6edf3")
+        title = expr_text.strip() if expr_text.strip() else '–'
+        self.ax.set_title(title, color="#e6edf3")
         self.status.set("Ready")
 
-    def on_keypad(self, token: str):
-        entry = self.expr_entry
-        if token in ("CLR", "clear"):
-            self.expr_var.set("")
-            self.lcd_expr.config(text="f(x) = –")
-            self.fx_label.config(text="f(x) = –")
-            self.plot()
-            return
-        if token == "DEL":
+    def _target_entry(self):
+        return getattr(self, "_last_entry", self.expr_entry)
+
+    def _replace_selection_or_insert(self, entry: ttk.Entry, text: str):
+        try:
+            sel_first = entry.index("sel.first")
+            sel_last = entry.index("sel.last")
+            entry.delete(sel_first, sel_last)
+            idx = sel_first
+        except tk.TclError:
             idx = entry.index(tk.INSERT)
-            if idx > 0:
-                entry.delete(idx - 1)
+        entry.insert(idx, text)
+        entry.focus_set()
+
+    def _delete_selection_or_backspace(self, entry: ttk.Entry):
+        try:
+            sel_first = entry.index("sel.first")
+            sel_last = entry.index("sel.last")
+            entry.delete(sel_first, sel_last)
             entry.focus_set()
             return
-        if token == "=":
-            self.plot()
+        except tk.TclError:
+            pass
+        idx = entry.index(tk.INSERT)
+        if idx > 0:
+            entry.delete(idx - 1)
+        entry.focus_set()
+
+    def on_keypad(self, token: str):
+        entry = self._target_entry()
+
+        if token in ("CLR", "clear"):
+            entry.delete(0, tk.END)
+            if entry is self.expr_entry:
+                self.lcd_expr.config(text="Equation: –")
+                self.plot()
+                self.fx_label.config(text="f(x) = –")
+            else:
+                self.basic_out.config(text="Result = ")
             return
+
+        if token == "DEL":
+            self._delete_selection_or_backspace(entry)
+            if entry is self.expr_entry:
+                self.lcd_expr.config(text=f"Equation: {(self.expr_entry.get() or '').strip() or '–'}")
+            return
+
+        if token == "=":
+            if entry is self.basic_entry:
+                self.eval_basic()
+            else:
+                self.plot()
+            return
+
         if token == "2nd":
             self.status.set("2nd: no alternate functions assigned")
             return
+
         text = "x**2" if token == "x^2" else token
-        idx = entry.index(tk.INSERT)
-        entry.insert(idx, text)
-        entry.focus_set()
-        self.lcd_expr.config(text=f"f(x) = {(self.expr_entry.get() or '').strip() or '–'}")
+        self._replace_selection_or_insert(entry, text)
+
+        if entry is self.expr_entry:
+            self.lcd_expr.config(text=f"Equation: {(self.expr_entry.get() or '').strip() or '–'}")
 
     def _get_domain(self):
         xmin_s = (self.xmin_var.get().strip() or "-10").replace(',', '.')
@@ -362,7 +498,7 @@ class GraphingCalculator(tk.Tk):
 
     def plot(self):
         expr = (self.expr_entry.get() or "").strip()
-        self.lcd_expr.config(text=f"f(x) = {expr if expr else '–'}")
+        self.lcd_expr.config(text=f"Equation: {expr if expr else '–'}")
 
         self._style_axes()
 
@@ -371,74 +507,130 @@ class GraphingCalculator(tk.Tk):
             self.canvas.draw()
             return
 
+        # domain
         try:
             xmin, xmax, ymin, ymax, n = self._get_domain()
         except ValueError as err:
             messagebox.showerror("Domain Error", str(err))
             return
 
-        x = np.linspace(xmin, xmax, n)
+        # Decide plotting mode
+        mode = _classify_equation(expr)
+
         try:
-            y = eval_expr(expr, x)
+            if mode['kind'] == 'hline':
+                y0 = float(mode['y0'])
+                self.ax.hlines(y0, xmin, xmax, linewidth=2)
+                self.ax.set_xlim(xmin, xmax)
+                self.ax.set_ylim(ymin, ymax)
+                self._set_status_title(expr)
+                self.ax.axhline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.ax.axvline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.canvas.draw()
+                self.status.set("Plotted horizontal line")
+                return
+
+            if mode['kind'] == 'vline':
+                x0 = float(mode['x0'])
+                self.ax.vlines(x0, ymin, ymax, linewidth=2)
+                self.ax.set_xlim(xmin, xmax)
+                self.ax.set_ylim(ymin, ymax)
+                self._set_status_title(expr)
+                self.ax.axhline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.ax.axvline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.canvas.draw()
+                self.status.set("Plotted vertical line")
+                return
+
+            if mode['kind'] == 'y_of_x':
+                rhs = mode['rhs']
+                x = np.linspace(xmin, xmax, n)
+                y = eval_expr(rhs, x)
+                y = np.asarray(y, dtype=float)
+                y[~np.isfinite(y)] = np.nan
+                # avoid spikes
+                dy = np.abs(np.diff(y))
+                jump = dy > (ymax - ymin) * 0.8
+                idx = np.where(jump)[0]
+                y[idx] = np.nan
+                y[idx + 1] = np.nan
+
+                ptype = (self.plot_type.get() or "line").lower()
+                if ptype == "bar":
+                    width = (xmax - xmin) / max(n, 1)
+                    self.ax.bar(x, y, width=width, align='center')
+                else:
+                    self.ax.plot(x, y)
+
+                self.ax.set_xlim(xmin, xmax)
+                self.ax.set_ylim(ymin, ymax)
+                self._set_status_title(expr)
+                self.ax.axhline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.ax.axvline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.canvas.draw()
+                self.status.set("Plotted y = f(x)")
+                return
+
+            if mode['kind'] == 'x_of_y':
+                rhs = mode['rhs']
+                y = np.linspace(ymin, ymax, max(50, min(int(n), 200)))
+                s = _normalize_expr(rhs)
+                try:
+                    xv = eval(s, {"__builtins__": {}}, {**ALLOWED, "y": y})
+                except Exception as err:
+                    raise ValueError(f"Error in x(y): {err}")
+                xv = np.asarray(xv, dtype=float)
+                xv[~np.isfinite(xv)] = np.nan
+                self.ax.plot(xv, y)
+                self.ax.set_xlim(xmin, xmax)
+                self.ax.set_ylim(ymin, ymax)
+                self._set_status_title(expr)
+                self.ax.axhline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.ax.axvline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.canvas.draw()
+                self.status.set("Plotted x = g(y)")
+                return
+
+            # implicit fallback with robust tolerance
+            if mode['kind'] == 'implicit':
+                n2 = max(200, min(int(n), 1200))  # denser mesh for wide windows
+                x = np.linspace(xmin, xmax, n2)
+                y = np.linspace(ymin, ymax, n2)
+                X, Y = np.meshgrid(x, y)
+                F = eval_expr2D(expr, X, Y)
+                F = np.asarray(F, dtype=float)
+                F[~np.isfinite(F)] = np.nan
+
+                # Try exact zero contour first
+                cs = self.ax.contour(X, Y, F, levels=[0])
+                empty = (not cs.allsegs) or (len(cs.allsegs[0]) == 0)
+
+                if empty:
+                    # scale-aware tolerance band around zero
+                    span = (xmax - xmin) + (ymax - ymin)
+                    tol = 1e-6 * span
+                    cs = self.ax.contour(X, Y, F, levels=[-tol, tol], linestyles="--")
+                    all_empty = (not cs.allsegs) or all(len(seglist) == 0 for seglist in cs.allsegs)
+                    if all_empty:
+                        self.status.set("No visible implicit curve in the chosen window.")
+                    else:
+                        self.status.set(f"Plotted implicit curve (±{tol:g} band)")
+                else:
+                    self.status.set("Plotted implicit curve")
+
+                self.ax.set_xlim(xmin, xmax)
+                self.ax.set_ylim(ymin, ymax)
+                self._set_status_title(expr)
+                self.ax.axhline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.ax.axvline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
+                self.canvas.draw()
+                return
+
         except ValueError as err:
             self._set_status_title(expr)
             self.canvas.draw()
             self.status.set(f"Error: {err}")
             return
-
-        y = np.asarray(y, dtype=float)
-
-        # 1) break at invalid values
-        y[~np.isfinite(y)] = np.nan
-
-        # 2) also break when values exceed the visible y-range so we don't draw
-        #    straight vertical segments to the plot edges
-        dy = np.abs(np.diff(y))
-        jump = dy > (ymax - ymin) * 0.8
-        idx = np.where(jump)[0]
-        y[idx] = np.nan
-        y[idx + 1] = np.nan
-
-        self._set_status_title(expr)
-
-        # draw the curve
-        ptype = (self.plot_type.get() or "line").lower()
-        if ptype == "bar":
-            width = (xmax - xmin) / max(n, 1)
-            self.ax.bar(x, y, width=width, align='center')
-        else:
-            self.ax.plot(x, y)
-
-        # set limits first so vlines span full height
-        self.ax.set_xlim(xmin, xmax)
-        self.ax.set_ylim(ymin, ymax)
-
-        # vertical asymptotes: where y becomes/ceases to be NaN
-        nan_mask = np.isnan(y)
-        edges = np.where(np.diff(nan_mask.astype(int)) != 0)[0]  # indices where mask flips
-
-        if edges.size:
-            # Pair consecutive edges: (start_of_nan, end_of_nan)
-            if edges.size % 2 == 1:
-                # odd edge count can happen at boundaries; drop the last
-                edges = edges[:-1]
-            pairs = edges.reshape(-1, 2)
-
-            # Midpoint in x between the two boundaries of each NaN run
-            left_mid  = (x[pairs[:, 0]] + x[pairs[:, 0] + 1]) / 2.0
-            right_mid = (x[pairs[:, 1]] + x[pairs[:, 1] + 1]) / 2.0
-            xv = (left_mid + right_mid) / 2.0
-
-            # Draw a single dashed grey line per asymptote
-            self.ax.vlines(xv, ymin, ymax, linestyles="--",
-                           colors="gray", linewidth=1, zorder=0)
-
-        # re-draw center axes after limits (to ensure visibility)
-        self.ax.axhline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
-        self.ax.axvline(0, linewidth=1.5, alpha=0.8, color=self.colors["axis0"])
-
-        self.canvas.draw()
-        self.status.set("Plotted successfully")
 
     def clear_plot(self):
         self.expr_var.set("")
@@ -446,7 +638,7 @@ class GraphingCalculator(tk.Tk):
         self._set_status_title("")
         self.canvas.draw()
         self.status.set("Cleared")
-        self.lcd_expr.config(text="f(x) = –")
+        self.lcd_expr.config(text="Equation: –")
         self.fx_label.config(text="f(x) = –")
 
     def eval_at_point(self):
@@ -457,17 +649,55 @@ class GraphingCalculator(tk.Tk):
         except ValueError:
             messagebox.showerror("Input Error", "x must be a number.")
             return
+        # Evaluate only for explicit y=f(x)
+        kind = _classify_equation(expr).get('kind')
+        if kind == 'y_of_x':
+            rhs = _classify_equation(expr)['rhs']
+            try:
+                fx = eval_expr(rhs, x0)
+            except ValueError as err:
+                messagebox.showerror("Expression Error", str(err))
+                self.status.set(f"Error: {err}")
+                return
+            fx_arr = np.asarray(fx)
+            fx_val = float(fx_arr.ravel()[0]) if fx_arr.size else float(fx)
+            self.fx_label.config(text=f"f(x) = {fx_val:.10g}")
+            self.status.set(f"Evaluated at x = {x0}")
+        else:
+            self.fx_label.config(text="f(x) = –")
+            messagebox.showinfo("Evaluate f(x)", "Evaluation at a point is only for forms like 'y = f(x)'.")
+            self.status.set("Ready")
+
+    def eval_basic(self):
+        expr = (self.basic_expr_var.get() or "").strip()
+        if not expr:
+            self.basic_out.config(text="Result = ")
+            return
+        if _contains_var(expr):
+            messagebox.showerror("Basic Calculator", "Basic mode does not allow variables x or y.")
+            return
         try:
-            fx = eval_expr(expr, x0)
+            val = eval_expr(expr, 0)  # x is ignored; variables not allowed here
         except ValueError as err:
-            messagebox.showerror("Expression Error", str(err))
+            messagebox.showerror("Basic Calculator", str(err))
             self.status.set(f"Error: {err}")
             return
 
-        fx_arr = np.asarray(fx)
-        fx_val = float(fx_arr.ravel()[0]) if fx_arr.size else float(fx)
-        self.fx_label.config(text=f"f(x) = {fx_val:.10g}")
-        self.status.set(f"Evaluated at x = {x0}")
+        arr = np.asarray(val)
+        if arr.size > 1:
+            messagebox.showerror(
+                "Basic Calculator",
+                "Expression returned an array; use the graphing mode"
+                " for variable-dependent functions.")
+            return
+        try:
+            num = float(arr.ravel()[0]) if arr.size else float(val)
+        except Exception:
+            messagebox.showerror("Basic Calculator", "Result is not a number.")
+            return
+
+        self.basic_out.config(text=f"Result = {num:.10g}")
+        self.status.set("Computed basic expression")
 
 
 if __name__ == "__main__":
